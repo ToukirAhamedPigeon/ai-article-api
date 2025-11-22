@@ -1,15 +1,22 @@
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, HttpUrl
 import uuid
 import os
 from dotenv import load_dotenv
 from typing import Optional
+import logging
+
 from .n8n import send_to_n8n
 
 # Load environment variables
 load_dotenv()
 
-# In-memory storage for results (replace with DB later if needed)
+# Configure logger
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("lovable-backend")
+
+# In-memory result store (replace with DB/Redis later)
 RESULTS = {}
 
 app = FastAPI(
@@ -18,6 +25,16 @@ app = FastAPI(
     description="Backend for Article Summarization using n8n workflow"
 )
 
+# ----------------------------
+# CORS (IMPORTANT)
+# ----------------------------
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],               # Wide open for development
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # ----------------------------
 # Models
@@ -27,6 +44,7 @@ class ArticleRequest(BaseModel):
     email: EmailStr
     article_url: HttpUrl
     session_id: Optional[str] = None
+
 
 class NotifyPayload(BaseModel):
     session_id: str
@@ -44,17 +62,19 @@ class NotifyPayload(BaseModel):
 @app.post("/api/v1/submit", status_code=202)
 async def submit_article(payload: ArticleRequest):
 
+    logger.info(f"Received submission: {payload.email}, {payload.article_url}")
+
     # Generate unique session id
     if not payload.session_id:
         payload.session_id = str(uuid.uuid4())
 
     # Load webhook URL
     n8n_webhook = os.getenv("N8N_WEBHOOK_URL")
-
     if not n8n_webhook:
+        logger.error("N8N_WEBHOOK_URL missing in environment")
         raise HTTPException(status_code=500, detail="n8n webhook not configured")
 
-    # Send payload to n8n workflow
+    # Forward to n8n
     result = await send_to_n8n(n8n_webhook, {
         "email": payload.email,
         "article_url": payload.article_url,
@@ -62,12 +82,12 @@ async def submit_article(payload: ArticleRequest):
     })
 
     if not result["success"]:
+        logger.error(f"Failed to forward to n8n: {result}")
         raise HTTPException(
             status_code=502,
             detail=f"Failed to forward to n8n: {result['response']}"
         )
 
-    # Prepare empty status
     RESULTS[payload.session_id] = {
         "status": "processing",
         "summary": None,
@@ -76,7 +96,8 @@ async def submit_article(payload: ArticleRequest):
         "article_url": payload.article_url,
     }
 
-    # Return session_id immediately to frontend
+    logger.info(f"Accepted job with session_id={payload.session_id}")
+
     return {
         "status": "accepted",
         "session_id": payload.session_id
@@ -84,11 +105,13 @@ async def submit_article(payload: ArticleRequest):
 
 
 # ----------------------------
-# Endpoint called by n8n when workflow finishes
+# n8n Callback
 # ----------------------------
 
 @app.post("/api/v1/notify")
 async def workflow_notify(payload: NotifyPayload):
+
+    logger.info(f"[CALLBACK] n8n completed job: {payload.session_id}")
 
     RESULTS[payload.session_id] = {
         "status": payload.status,
@@ -98,17 +121,17 @@ async def workflow_notify(payload: NotifyPayload):
         "article_url": payload.article_url,
     }
 
-    return { "received": True }
+    return {"received": True}
 
 
 # ----------------------------
-# Frontend checks status
+# Frontend polls job status
 # ----------------------------
 
 @app.get("/api/v1/status/{session_id}")
 async def check_status(session_id: str):
-
     if session_id not in RESULTS:
+        logger.warning(f"Invalid session_id requested: {session_id}")
         raise HTTPException(status_code=404, detail="Invalid session_id")
 
     return RESULTS[session_id]
